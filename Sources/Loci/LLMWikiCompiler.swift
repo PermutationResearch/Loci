@@ -52,16 +52,14 @@ enum LLMWikiCompiler {
             let truncationNote = excerpt.count < source.excerpt.count ? " [excerpt truncated]" : ""
             return "[S\(index + 1)] \(source.title)\n\(excerpt)\(truncationNote)"
         }.joined(separator: "\n\n")
-        let claimText = claims.map { claim in
-            "[\(claim.category.title)] \(claim.content)"
-        }.joined(separator: "\n")
+        let claimText = claims.map(researchClaimPromptEntry).joined(separator: "\n")
 
         let userMessage = """
         Workspace: \(workspaceName)
         Requested mode: \(mode.title)
         Task: \(mode.instructions)
 
-        Existing claims (user-authored unless explicitly marked AI-generated):
+        Existing claims with their authorship explicitly marked:
         \(claimText.isEmpty ? "(none)" : claimText)
 
         Source excerpts. Cite only these with the exact bracketed IDs, and distinguish source statements from inference:
@@ -87,6 +85,11 @@ enum LLMWikiCompiler {
         case .failure(let failure):
             throw ResearchAnalysisFailure(message: failure.message)
         }
+    }
+
+    static func researchClaimPromptEntry(_ claim: ResearchClaim) -> String {
+        let authorship = claim.isAIGenerated ? "AI-generated" : "user-authored"
+        return "[\(claim.category.title); \(authorship)] \(claim.content)"
     }
 
     static func compile(

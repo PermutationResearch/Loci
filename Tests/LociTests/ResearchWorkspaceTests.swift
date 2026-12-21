@@ -19,6 +19,64 @@ struct ResearchWorkspaceTests {
         #expect(ClaimSourceRelation.allCases.map(\.title) == ["Supports", "Contradicts", "Context"])
     }
 
+    @Test("Repeated analysis preserves whether claims were AI-generated")
+    func claimPromptEntryPreservesAuthorship() {
+        let now = Date()
+        let userClaim = ResearchClaim(
+            id: UUID(), workspaceID: UUID(), category: .interpretation, content: "Same text",
+            reviewStatus: .accepted, isAIGenerated: false, analysisID: nil, boardPosition: .zero,
+            createdAt: now, updatedAt: now
+        )
+        let generatedClaim = ResearchClaim(
+            id: UUID(), workspaceID: userClaim.workspaceID, category: .interpretation, content: "Same text",
+            reviewStatus: .accepted, isAIGenerated: true, analysisID: UUID(), boardPosition: .zero,
+            createdAt: now, updatedAt: now
+        )
+
+        #expect(LLMWikiCompiler.researchClaimPromptEntry(userClaim) == "[Interpretation; user-authored] Same text")
+        #expect(LLMWikiCompiler.researchClaimPromptEntry(generatedClaim) == "[Interpretation; AI-generated] Same text")
+    }
+
+    @Test("Quick Note provenance resolves to its stored raw source")
+    @MainActor
+    func quickNoteSourceURIUsesExistingRawFile() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let note = ReferenceItem(
+            id: UUID(),
+            title: "Field note",
+            subtitle: "Quick Note",
+            fileName: "field-note.md",
+            kind: .typography,
+            group: .memory,
+            theme: .paper,
+            aspectRatio: 0.82,
+            collectionID: nil,
+            isInbox: true,
+            isTrashed: false,
+            thumbnailPath: nil,
+            canvasPosition: .zero,
+            infinityPosition: .zero
+        )
+        MarkdownVault.writeRawSourcePackage(
+            for: note,
+            source: .clipboard,
+            payload: "Original Quick Note content.",
+            rootURL: root
+        )
+        let expectedURL = root
+            .appendingPathComponent("raw/\(MarkdownVault.slug(for: note))", isDirectory: true)
+            .appendingPathComponent("extracted.txt")
+        let resolvedURI = LibraryStore.researchSourceURI(
+            for: note,
+            originalsURL: root.appendingPathComponent("Assets/Originals", isDirectory: true),
+            vaultRootURL: root
+        )
+
+        #expect(resolvedURI == expectedURL.path)
+        #expect(FileManager.default.fileExists(atPath: resolvedURI ?? ""))
+    }
+
     @Test("Version five migration preserves existing references and original files")
     @MainActor
     func migrationPreservesExistingLibraryAndOriginals() throws {

@@ -118,6 +118,7 @@ struct LociShell: View {
                 return .handled
             }
             .onDeleteCommand {
+                guard store.selectedFilter != .research else { return }
                 store.sendSelectionToTrash(undoManager: undoManager)
             }
             .onExitCommand {

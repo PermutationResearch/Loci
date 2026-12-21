@@ -926,15 +926,55 @@ final class LibraryStore {
     }
 
     func addResearchSource(from reference: ReferenceItem, excerpt: String = "") {
-        guard let persistence else { return }
-        let uri = reference.websiteURL?.absoluteString
-            ?? persistence.originalsURL.appendingPathComponent(reference.fileName).path
+        guard let persistence,
+              let uri = Self.researchSourceURI(
+                  for: reference,
+                  originalsURL: persistence.originalsURL,
+                  vaultRootURL: persistence.rootURL
+              ) else {
+            researchStorageError = "Could not add source: no existing URL or stored source file was found for this reference."
+            return
+        }
         addResearchSource(
             title: reference.title,
             sourceURI: uri,
             excerpt: excerpt,
             referenceID: reference.id
         )
+    }
+
+    static func researchSourceURI(
+        for reference: ReferenceItem,
+        originalsURL: URL,
+        vaultRootURL: URL
+    ) -> String? {
+        if let websiteURL = reference.websiteURL {
+            return websiteURL.absoluteString
+        }
+
+        let fileManager = FileManager.default
+        let originalURL = originalsURL.appendingPathComponent(reference.fileName)
+        if fileManager.fileExists(atPath: originalURL.path) {
+            return originalURL.path
+        }
+
+        let packageURL = vaultRootURL
+            .appendingPathComponent("raw/\(MarkdownVault.slug(for: reference))", isDirectory: true)
+        let originalPathURL = packageURL.appendingPathComponent("original-path.txt")
+        if let originalPath = try? String(contentsOf: originalPathURL, encoding: .utf8) {
+            let path = originalPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !path.isEmpty, fileManager.fileExists(atPath: path) {
+                return path
+            }
+        }
+
+        for fileName in ["extracted.txt", "source.md"] {
+            let sourceURL = packageURL.appendingPathComponent(fileName)
+            if fileManager.fileExists(atPath: sourceURL.path) {
+                return sourceURL.path
+            }
+        }
+        return nil
     }
 
     func moveResearchSource(_ source: ResearchSource, to position: CGPoint) {
