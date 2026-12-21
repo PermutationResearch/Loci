@@ -191,6 +191,8 @@ LOCI_LLM_MODEL=
 
 Loci also tries local vault search. If no LLM is configured, local search still works where possible.
 
+Research IAIF can be invoked separately from a research workspace. It sends selected claims and source excerpts only to the local Ollama endpoint at `127.0.0.1:11434`; it does not use OpenRouter as a fallback. Results are saved as AI-generated proposals with source associations and require explicit acceptance before they become interpretation claims. Original source records and files are not replaced by model output.
+
 Privacy rule:
 
 - LLM workflows may send selected source text to the configured provider.

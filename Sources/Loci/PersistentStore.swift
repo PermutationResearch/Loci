@@ -123,8 +123,8 @@ final class LociPersistentStore {
     )
     """
 
-    init() throws {
-        rootURL = LibraryLocation.currentRootURL
+    init(rootURL: URL = LibraryLocation.currentRootURL) throws {
+        self.rootURL = rootURL
         databaseURL = Self.databaseURL(in: rootURL)
         assetRootURL = rootURL.appendingPathComponent("Assets", isDirectory: true)
         originalsURL = assetRootURL.appendingPathComponent("Originals", isDirectory: true)
@@ -1095,6 +1095,615 @@ final class LociPersistentStore {
                 execute(statement)
             }
         }
+
+        if migrationVersion() < 5 {
+            let v5 = [
+                """
+                CREATE TABLE research_workspaces (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK (kind IN ('research', 'creative')),
+                    template TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """,
+                "CREATE INDEX idx_research_workspaces_updated ON research_workspaces(updated_at)",
+                """
+                CREATE TABLE research_sources (
+                    id TEXT PRIMARY KEY,
+                    workspace_id TEXT NOT NULL REFERENCES research_workspaces(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    source_uri TEXT NOT NULL,
+                    excerpt TEXT NOT NULL DEFAULT '',
+                    reference_id TEXT REFERENCES reference_items(id) ON DELETE SET NULL,
+                    board_x REAL NOT NULL DEFAULT 80,
+                    board_y REAL NOT NULL DEFAULT 100,
+                    created_at TEXT NOT NULL
+                )
+                """,
+                "CREATE INDEX idx_research_sources_workspace ON research_sources(workspace_id, created_at)",
+                """
+                CREATE TABLE research_analyses (
+                    id TEXT PRIMARY KEY,
+                    workspace_id TEXT NOT NULL REFERENCES research_workspaces(id) ON DELETE CASCADE,
+                    mode TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'proposed' CHECK (status IN ('proposed', 'accepted', 'rejected')),
+                    created_at TEXT NOT NULL,
+                    accepted_at TEXT
+                )
+                """,
+                "CREATE INDEX idx_research_analyses_workspace ON research_analyses(workspace_id, created_at)",
+                """
+                CREATE TABLE research_analysis_sources (
+                    analysis_id TEXT NOT NULL REFERENCES research_analyses(id) ON DELETE CASCADE,
+                    source_id TEXT NOT NULL REFERENCES research_sources(id) ON DELETE CASCADE,
+                    PRIMARY KEY (analysis_id, source_id)
+                )
+                """,
+                """
+                CREATE TABLE research_claims (
+                    id TEXT PRIMARY KEY,
+                    workspace_id TEXT NOT NULL REFERENCES research_workspaces(id) ON DELETE CASCADE,
+                    category TEXT NOT NULL CHECK (category IN ('fact', 'observation', 'interpretation', 'hypothesis', 'question')),
+                    content TEXT NOT NULL,
+                    review_status TEXT NOT NULL DEFAULT 'accepted' CHECK (review_status IN ('proposed', 'accepted', 'rejected')),
+                    is_ai_generated INTEGER NOT NULL DEFAULT 0,
+                    analysis_id TEXT REFERENCES research_analyses(id) ON DELETE SET NULL,
+                    board_x REAL NOT NULL DEFAULT 620,
+                    board_y REAL NOT NULL DEFAULT 100,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """,
+                "CREATE INDEX idx_research_claims_workspace ON research_claims(workspace_id, created_at)",
+                """
+                CREATE TABLE research_claim_sources (
+                    claim_id TEXT NOT NULL REFERENCES research_claims(id) ON DELETE CASCADE,
+                    source_id TEXT NOT NULL REFERENCES research_sources(id) ON DELETE CASCADE,
+                    relation TEXT NOT NULL CHECK (relation IN ('supports', 'contradicts', 'contextual')),
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (claim_id, source_id)
+                )
+                """,
+                "CREATE INDEX idx_research_claim_sources_source ON research_claim_sources(source_id)",
+                """
+                CREATE TABLE investigation_events (
+                    id TEXT PRIMARY KEY,
+                    workspace_id TEXT NOT NULL REFERENCES research_workspaces(id) ON DELETE CASCADE,
+                    occurred_at TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '',
+                    source_id TEXT REFERENCES research_sources(id) ON DELETE SET NULL,
+                    created_at TEXT NOT NULL
+                )
+                """,
+                "CREATE INDEX idx_investigation_events_timeline ON investigation_events(workspace_id, occurred_at DESC)",
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (5, '\(timestamp())')"
+            ]
+            try executeMigration(v5)
+        }
+    }
+
+    private func executeMigration(_ statements: [String]) throws {
+        try executeChecked("BEGIN IMMEDIATE")
+        do {
+            for statement in statements {
+                try executeChecked(statement)
+            }
+            try executeChecked("COMMIT")
+        } catch {
+            try? executeChecked("ROLLBACK")
+            throw error
+        }
+    }
+
+    private func executeChecked(_ sql: String) throws {
+        var error: UnsafeMutablePointer<CChar>?
+        guard sqlite3_exec(db, sql, nil, nil, &error) == SQLITE_OK else {
+            let message = error.map { String(cString: $0) } ?? errorMessage
+            sqlite3_free(error)
+            throw NSError(domain: "Loci.SQLite.Migration", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+        }
+    }
+
+    func loadResearchWorkspaces() throws -> [ResearchWorkspace] {
+        guard let queue = grdbQueue else { return [] }
+        return try queue.read { db in
+            try Row.fetchAll(
+                db,
+                sql: "SELECT id, name, kind, template, created_at, updated_at FROM research_workspaces ORDER BY updated_at DESC"
+            ).compactMap(researchWorkspace(from:))
+        }
+    }
+
+    func loadResearchWorkspaceSnapshot(id: UUID) throws -> ResearchWorkspaceSnapshot? {
+        guard let queue = grdbQueue else { return nil }
+        return try queue.read { db in
+            guard let workspaceRow = try Row.fetchOne(
+                db,
+                sql: "SELECT id, name, kind, template, created_at, updated_at FROM research_workspaces WHERE id = ?",
+                arguments: [id.uuidString]
+            ), let workspace = researchWorkspace(from: workspaceRow) else {
+                return nil
+            }
+
+            let claims = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT id, workspace_id, category, content, review_status, is_ai_generated,
+                       analysis_id, board_x, board_y, created_at, updated_at
+                FROM research_claims WHERE workspace_id = ? ORDER BY created_at
+                """,
+                arguments: [id.uuidString]
+            ).compactMap(researchClaim(from:))
+            let sources = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT id, workspace_id, title, source_uri, excerpt, reference_id,
+                       board_x, board_y, created_at
+                FROM research_sources WHERE workspace_id = ? ORDER BY created_at
+                """,
+                arguments: [id.uuidString]
+            ).compactMap(researchSource(from:))
+            let links = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT claim_id, source_id, relation, note
+                FROM research_claim_sources
+                WHERE claim_id IN (SELECT id FROM research_claims WHERE workspace_id = ?)
+                ORDER BY created_at
+                """,
+                arguments: [id.uuidString]
+            ).compactMap(researchClaimSourceLink(from:))
+            let events = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT id, workspace_id, occurred_at, title, detail, source_id, created_at
+                FROM investigation_events WHERE workspace_id = ?
+                ORDER BY occurred_at DESC, created_at DESC
+                """,
+                arguments: [id.uuidString]
+            ).compactMap(investigationEvent(from:))
+            let analyses = try loadResearchAnalyses(db: db, workspaceID: id)
+
+            return ResearchWorkspaceSnapshot(
+                workspace: workspace,
+                claims: claims,
+                sources: sources,
+                links: links,
+                events: events,
+                analyses: analyses
+            )
+        }
+    }
+
+    func saveResearchWorkspace(_ workspace: ResearchWorkspace) throws {
+        guard let queue = grdbQueue else { return }
+        try queue.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO research_workspaces (id, name, kind, template, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    kind = excluded.kind,
+                    template = excluded.template,
+                    updated_at = excluded.updated_at
+                """,
+                arguments: [
+                    workspace.id.uuidString,
+                    workspace.name,
+                    workspace.kind.rawValue,
+                    workspace.template?.rawValue,
+                    iso8601.string(from: workspace.createdAt),
+                    iso8601.string(from: workspace.updatedAt)
+                ]
+            )
+        }
+    }
+
+    func saveResearchClaim(_ claim: ResearchClaim) throws {
+        guard let queue = grdbQueue else { return }
+        try queue.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO research_claims (
+                    id, workspace_id, category, content, review_status, is_ai_generated, analysis_id,
+                    board_x, board_y, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    category = excluded.category,
+                    content = excluded.content,
+                    review_status = excluded.review_status,
+                    board_x = excluded.board_x,
+                    board_y = excluded.board_y,
+                    updated_at = excluded.updated_at
+                """,
+                arguments: [
+                    claim.id.uuidString,
+                    claim.workspaceID.uuidString,
+                    claim.category.rawValue,
+                    claim.content,
+                    claim.reviewStatus.rawValue,
+                    claim.isAIGenerated ? 1 : 0,
+                    claim.analysisID?.uuidString,
+                    Double(claim.boardPosition.x),
+                    Double(claim.boardPosition.y),
+                    iso8601.string(from: claim.createdAt),
+                    iso8601.string(from: claim.updatedAt)
+                ]
+            )
+        }
+    }
+
+    func saveResearchSource(_ source: ResearchSource) throws {
+        guard let queue = grdbQueue else { return }
+        try queue.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO research_sources (
+                    id, workspace_id, title, source_uri, excerpt, reference_id, board_x, board_y, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    source_uri = excluded.source_uri,
+                    excerpt = excluded.excerpt,
+                    reference_id = excluded.reference_id,
+                    board_x = excluded.board_x,
+                    board_y = excluded.board_y
+                """,
+                arguments: [
+                    source.id.uuidString,
+                    source.workspaceID.uuidString,
+                    source.title,
+                    source.sourceURI,
+                    source.excerpt,
+                    source.referenceID?.uuidString,
+                    Double(source.boardPosition.x),
+                    Double(source.boardPosition.y),
+                    iso8601.string(from: source.createdAt)
+                ]
+            )
+        }
+    }
+
+    func saveResearchClaimSourceLink(_ link: ResearchClaimSourceLink) throws {
+        guard let queue = grdbQueue else { return }
+        try queue.write { db in
+            let claimWorkspaceID = try String.fetchOne(
+                db,
+                sql: "SELECT workspace_id FROM research_claims WHERE id = ?",
+                arguments: [link.claimID.uuidString]
+            )
+            let sourceWorkspaceID = try String.fetchOne(
+                db,
+                sql: "SELECT workspace_id FROM research_sources WHERE id = ?",
+                arguments: [link.sourceID.uuidString]
+            )
+            guard let workspaceID = claimWorkspaceID, workspaceID == sourceWorkspaceID else {
+                throw NSError(
+                    domain: "Loci.Research",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Claims and sources must belong to the same workspace."]
+                )
+            }
+            try db.execute(
+                sql: """
+                INSERT INTO research_claim_sources (claim_id, source_id, relation, note, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(claim_id, source_id) DO UPDATE SET relation = excluded.relation, note = excluded.note
+                """,
+                arguments: [
+                    link.claimID.uuidString,
+                    link.sourceID.uuidString,
+                    link.relation.rawValue,
+                    link.note,
+                    timestamp()
+                ]
+            )
+        }
+    }
+
+    func saveInvestigationEvent(_ event: InvestigationEvent) throws {
+        guard let queue = grdbQueue else { return }
+        try queue.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO investigation_events (id, workspace_id, occurred_at, title, detail, source_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    occurred_at = excluded.occurred_at,
+                    title = excluded.title,
+                    detail = excluded.detail,
+                    source_id = excluded.source_id
+                """,
+                arguments: [
+                    event.id.uuidString,
+                    event.workspaceID.uuidString,
+                    iso8601.string(from: event.occurredAt),
+                    event.title,
+                    event.detail,
+                    event.sourceID?.uuidString,
+                    iso8601.string(from: event.createdAt)
+                ]
+            )
+        }
+    }
+
+    func saveResearchAnalysis(_ analysis: ResearchAnalysis) throws {
+        guard let queue = grdbQueue else { return }
+        try queue.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO research_analyses (id, workspace_id, mode, model, content, status, created_at, accepted_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    content = excluded.content,
+                    status = excluded.status,
+                    accepted_at = excluded.accepted_at
+                """,
+                arguments: [
+                    analysis.id.uuidString,
+                    analysis.workspaceID.uuidString,
+                    analysis.mode.rawValue,
+                    analysis.model,
+                    analysis.content,
+                    analysis.status.rawValue,
+                    iso8601.string(from: analysis.createdAt),
+                    analysis.acceptedAt.map(iso8601.string(from:))
+                ]
+            )
+            try db.execute(
+                sql: "DELETE FROM research_analysis_sources WHERE analysis_id = ?",
+                arguments: [analysis.id.uuidString]
+            )
+            for sourceID in analysis.sourceIDs {
+                try db.execute(
+                    sql: "INSERT INTO research_analysis_sources (analysis_id, source_id) VALUES (?, ?)",
+                    arguments: [analysis.id.uuidString, sourceID.uuidString]
+                )
+            }
+        }
+    }
+
+    func acceptResearchAnalysis(id: UUID, claim: ResearchClaim) throws {
+        guard let queue = grdbQueue else { return }
+        try queue.write { db in
+            try db.execute(
+                sql: """
+                UPDATE research_analyses SET status = 'accepted', accepted_at = ?
+                WHERE id = ? AND workspace_id = ? AND status = 'proposed'
+                """,
+                arguments: [
+                    timestamp(),
+                    id.uuidString,
+                    claim.workspaceID.uuidString
+                ]
+            )
+            guard db.changesCount == 1 else {
+                throw NSError(
+                    domain: "Loci.Research",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "This analysis is no longer awaiting acceptance."]
+                )
+            }
+            try db.execute(
+                sql: """
+                INSERT INTO research_claims (
+                    id, workspace_id, category, content, review_status, is_ai_generated, analysis_id,
+                    board_x, board_y, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, 'accepted', 1, ?, ?, ?, ?, ?)
+                """,
+                arguments: [
+                    claim.id.uuidString,
+                    claim.workspaceID.uuidString,
+                    ResearchClaimCategory.interpretation.rawValue,
+                    claim.content,
+                    id.uuidString,
+                    Double(claim.boardPosition.x),
+                    Double(claim.boardPosition.y),
+                    timestamp(),
+                    timestamp()
+                ]
+            )
+            try db.execute(
+                sql: """
+                INSERT INTO research_claim_sources (claim_id, source_id, relation, note, created_at)
+                SELECT ?, source_id, 'contextual', '', ?
+                FROM research_analysis_sources WHERE analysis_id = ?
+                """,
+                arguments: [claim.id.uuidString, timestamp(), id.uuidString]
+            )
+        }
+    }
+
+    func rejectResearchAnalysis(id: UUID, workspaceID: UUID) throws {
+        guard let queue = grdbQueue else { return }
+        try queue.write { db in
+            try db.execute(
+                sql: """
+                UPDATE research_analyses SET status = 'rejected'
+                WHERE id = ? AND workspace_id = ? AND status = 'proposed'
+                """,
+                arguments: [id.uuidString, workspaceID.uuidString]
+            )
+            guard db.changesCount == 1 else {
+                throw NSError(
+                    domain: "Loci.Research",
+                    code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: "This analysis is no longer awaiting a decision."]
+                )
+            }
+        }
+    }
+
+    private func loadResearchAnalyses(db: Database, workspaceID: UUID) throws -> [ResearchAnalysis] {
+        let rows = try Row.fetchAll(
+            db,
+            sql: """
+            SELECT id, workspace_id, mode, model, content, status, created_at, accepted_at
+            FROM research_analyses WHERE workspace_id = ? ORDER BY created_at DESC
+            """,
+            arguments: [workspaceID.uuidString]
+        )
+        var sourceIDsByAnalysis: [UUID: [UUID]] = [:]
+        let sourceRows = try Row.fetchAll(
+            db,
+            sql: """
+            SELECT analysis_id, source_id FROM research_analysis_sources
+            WHERE analysis_id IN (SELECT id FROM research_analyses WHERE workspace_id = ?)
+            ORDER BY rowid
+            """,
+            arguments: [workspaceID.uuidString]
+        )
+        for row in sourceRows {
+            guard let analysisText = row["analysis_id"] as String?,
+                  let analysisID = UUID(uuidString: analysisText),
+                  let sourceText = row["source_id"] as String?,
+                  let sourceID = UUID(uuidString: sourceText) else { continue }
+            sourceIDsByAnalysis[analysisID, default: []].append(sourceID)
+        }
+
+        return rows.compactMap { row in
+            guard let idText = row["id"] as String?,
+                  let id = UUID(uuidString: idText),
+                  let workspaceText = row["workspace_id"] as String?,
+                  let storedWorkspaceID = UUID(uuidString: workspaceText),
+                  let modeText = row["mode"] as String?,
+                  let mode = ResearchAnalysisMode(rawValue: modeText),
+                  let model = row["model"] as String?,
+                  let content = row["content"] as String?,
+                  let statusText = row["status"] as String?,
+                  let status = ResearchAnalysisStatus(rawValue: statusText),
+                  let createdAt = date(from: row["created_at"] as String?) else { return nil }
+            return ResearchAnalysis(
+                id: id,
+                workspaceID: storedWorkspaceID,
+                mode: mode,
+                model: model,
+                content: content,
+                sourceIDs: sourceIDsByAnalysis[id] ?? [],
+                status: status,
+                createdAt: createdAt,
+                acceptedAt: date(from: row["accepted_at"] as String?)
+            )
+        }
+    }
+
+    private func researchWorkspace(from row: Row) -> ResearchWorkspace? {
+        guard let idText = row["id"] as String?,
+              let id = UUID(uuidString: idText),
+              let name = row["name"] as String?,
+              let kindText = row["kind"] as String?,
+              let kind = ResearchWorkspaceKind(rawValue: kindText),
+              let createdAt = date(from: row["created_at"] as String?),
+              let updatedAt = date(from: row["updated_at"] as String?) else { return nil }
+        return ResearchWorkspace(
+            id: id,
+            name: name,
+            kind: kind,
+            template: (row["template"] as String?).flatMap(CreativeBoardTemplate.init(rawValue:)),
+            createdAt: createdAt,
+            updatedAt: updatedAt
+        )
+    }
+
+    private func researchClaim(from row: Row) -> ResearchClaim? {
+        guard let idText = row["id"] as String?,
+              let id = UUID(uuidString: idText),
+              let workspaceText = row["workspace_id"] as String?,
+              let workspaceID = UUID(uuidString: workspaceText),
+              let categoryText = row["category"] as String?,
+              let category = ResearchClaimCategory(rawValue: categoryText),
+              let content = row["content"] as String?,
+              let statusText = row["review_status"] as String?,
+              let status = ResearchClaimReviewStatus(rawValue: statusText),
+              let createdAt = date(from: row["created_at"] as String?),
+              let updatedAt = date(from: row["updated_at"] as String?) else { return nil }
+        return ResearchClaim(
+            id: id,
+            workspaceID: workspaceID,
+            category: category,
+            content: content,
+            reviewStatus: status,
+            isAIGenerated: (row["is_ai_generated"] as Int? ?? 0) != 0,
+            analysisID: (row["analysis_id"] as String?).flatMap(UUID.init(uuidString:)),
+            boardPosition: CGPoint(
+                x: row["board_x"] as Double? ?? 620,
+                y: row["board_y"] as Double? ?? 100
+            ),
+            createdAt: createdAt,
+            updatedAt: updatedAt
+        )
+    }
+
+    private func researchSource(from row: Row) -> ResearchSource? {
+        guard let idText = row["id"] as String?,
+              let id = UUID(uuidString: idText),
+              let workspaceText = row["workspace_id"] as String?,
+              let workspaceID = UUID(uuidString: workspaceText),
+              let title = row["title"] as String?,
+              let sourceURI = row["source_uri"] as String?,
+              let createdAt = date(from: row["created_at"] as String?) else { return nil }
+        return ResearchSource(
+            id: id,
+            workspaceID: workspaceID,
+            title: title,
+            sourceURI: sourceURI,
+            excerpt: row["excerpt"] as String? ?? "",
+            referenceID: (row["reference_id"] as String?).flatMap(UUID.init(uuidString:)),
+            boardPosition: CGPoint(
+                x: row["board_x"] as Double? ?? 80,
+                y: row["board_y"] as Double? ?? 100
+            ),
+            createdAt: createdAt
+        )
+    }
+
+    private func researchClaimSourceLink(from row: Row) -> ResearchClaimSourceLink? {
+        guard let claimText = row["claim_id"] as String?,
+              let claimID = UUID(uuidString: claimText),
+              let sourceText = row["source_id"] as String?,
+              let sourceID = UUID(uuidString: sourceText),
+              let relationText = row["relation"] as String?,
+              let relation = ClaimSourceRelation(rawValue: relationText) else { return nil }
+        return ResearchClaimSourceLink(
+            claimID: claimID,
+            sourceID: sourceID,
+            relation: relation,
+            note: row["note"] as String? ?? ""
+        )
+    }
+
+    private func investigationEvent(from row: Row) -> InvestigationEvent? {
+        guard let idText = row["id"] as String?,
+              let id = UUID(uuidString: idText),
+              let workspaceText = row["workspace_id"] as String?,
+              let workspaceID = UUID(uuidString: workspaceText),
+              let occurredAt = date(from: row["occurred_at"] as String?),
+              let title = row["title"] as String?,
+              let createdAt = date(from: row["created_at"] as String?) else { return nil }
+        return InvestigationEvent(
+            id: id,
+            workspaceID: workspaceID,
+            occurredAt: occurredAt,
+            title: title,
+            detail: row["detail"] as String? ?? "",
+            sourceID: (row["source_id"] as String?).flatMap(UUID.init(uuidString:)),
+            createdAt: createdAt
+        )
+    }
+
+    private func date(from value: String?) -> Date? {
+        guard let value else { return nil }
+        return iso8601.date(from: value)
     }
 
     private func loadCollections() -> [ReferenceCollection] {

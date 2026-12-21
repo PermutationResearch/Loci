@@ -227,7 +227,7 @@ struct LociShell: View {
         switch store.selectedFilter {
         case .all, .inbox, .xBookmarks, .trash, .collection:
             return true
-        case .files, .chat, .api, .graph, .timeline, .review, .capabilities, .patterns, .rules:
+        case .research, .files, .chat, .api, .graph, .timeline, .review, .capabilities, .patterns, .rules:
             return false
         }
     }
@@ -383,6 +383,13 @@ struct MainReferencePane: View {
                     .zIndex(12)
             }
 
+            if store.selectedFilter == .research {
+                ResearchWorkspaceView(store: store)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(LociColor.surface)
+                    .zIndex(12)
+            }
+
             if store.selectedFilter == .graph {
                 GraphExplorerView(store: store)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -467,7 +474,7 @@ struct MainReferencePane: View {
         switch store.selectedFilter {
         case .all, .inbox, .xBookmarks, .trash, .collection:
             return true
-        case .files, .chat, .api, .graph, .timeline, .review, .capabilities, .patterns, .rules:
+        case .research, .files, .chat, .api, .graph, .timeline, .review, .capabilities, .patterns, .rules:
             return false
         }
     }
@@ -1229,6 +1236,7 @@ struct LociTitle: View {
         switch store.selectedFilter {
         case .all: "LOCI LIBRARY"
         case .inbox: "INBOX"
+        case .research: "RESEARCH WORKSPACES"
         case .xBookmarks: "X BOOKMARKS"
         case .files: "FILES"
         case .trash: "TRASH"
@@ -1320,6 +1328,14 @@ struct LociSidebar: View {
                 }
                 .onDrop(of: [.text], isTargeted: nil) { providers in
                     moveDroppedReferences(from: providers, to: nil)
+                }
+                LociSidebarRow(
+                    title: "Research",
+                    symbol: "point.3.connected.trianglepath.dotted",
+                    count: store.researchWorkspaces.count.formatted(),
+                    isSelected: store.selectedFilter == .research
+                ) {
+                    selectFilter(.research)
                 }
             }
 
@@ -1556,7 +1572,7 @@ struct LociSidebar: View {
         switch store.selectedFilter {
         case .api, .graph, .capabilities, .patterns, .rules, .xBookmarks, .files, .trash:
             true
-        case .all, .inbox, .chat, .timeline, .review, .collection:
+        case .all, .inbox, .research, .chat, .timeline, .review, .collection:
             false
         }
     }

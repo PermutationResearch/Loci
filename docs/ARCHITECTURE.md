@@ -41,6 +41,8 @@ Views should read the narrowest state they need. Expensive file, database, image
 
 Large source payloads remain in the database. The live UI keeps `XBookmarkPayloadSummary` projections rather than full browser-extension HTML and transcript payloads.
 
+Research workspaces use additive versioned tables for claims, source records, typed claim/source relationships, investigation events, and IAIF proposals. Source records retain original URLs or library paths and can link to existing references; the migration does not rewrite, move, or replace captured originals. AI analyses remain proposals until the user explicitly adds one as an interpretation claim, which retains its analysis and source links.
+
 ### Assets and libraries
 
 The default library lives under:
@@ -77,6 +79,8 @@ X sync uses OAuth 2.0 with PKCE. Access and refresh tokens are stored in the mac
 
 LLM assistance is optional. Local vault search remains available without it. When a user configures an external provider, selected source context may leave the Mac; prompts and responses are excluded from telemetry.
 
+Research IAIF is a separate, explicit local-only workflow. It sends selected workspace claims and source excerpts to Ollama at `127.0.0.1:11434`, records the model and source IDs, and labels the result as an AI-generated proposal. It does not fall back to OpenRouter or accept an analysis without a user action.
+
 ### Telemetry
 
 Telemetry is disabled by default. Its implementation allowlists aggregate property names and rejects non-HTTPS upload endpoints. See [Telemetry and Privacy](TELEMETRY_AND_PRIVACY.md) for the data contract.
@@ -90,6 +94,7 @@ Changes must preserve these invariants:
 3. Credentials and OAuth tokens never enter the library database or source tree.
 4. External network use is explicit and attributable to a configured integration.
 5. Database and filesystem migrations preserve existing libraries.
+6. Research records retain original sources as provenance; generated interpretations remain labeled and separate from user-authored claims.
 
 ## Verification
 
