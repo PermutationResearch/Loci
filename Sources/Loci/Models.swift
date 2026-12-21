@@ -44,6 +44,7 @@ enum ViewMode: String, CaseIterable, Identifiable {
 enum CollectionFilter: Hashable {
     case all
     case inbox
+    case research
     case xBookmarks
     case files
     case trash
@@ -63,6 +64,7 @@ private extension CollectionFilter {
         switch self {
         case .all: "all"
         case .inbox: "inbox"
+        case .research: "research"
         case .xBookmarks: "x_bookmarks"
         case .files: "files"
         case .trash: "trash"
@@ -281,6 +283,10 @@ final class LibraryStore {
     var notebookActiveItemID: ReferenceItem.ID?
     /// The last Space selected by the user; Ask Loci uses it as a Creative Thread scope.
     var activeThreadID: ReferenceCollection.ID?
+    private(set) var researchWorkspaces: [ResearchWorkspace] = []
+    private(set) var researchSnapshot: ResearchWorkspaceSnapshot?
+    var selectedResearchWorkspaceID: UUID?
+    var researchStorageError: String?
 
     var collections: [ReferenceCollection]
     var items: [ReferenceItem]
@@ -316,6 +322,13 @@ final class LibraryStore {
         self.items = hydratedItems
         self.persistence = persistence
         self.xBookmarkPayloadsByReferenceID = xPayloads
+        if let persistence {
+            do {
+                self.researchWorkspaces = try persistence.loadResearchWorkspaces()
+            } catch {
+                self.researchStorageError = "Could not load research workspaces: \(error.localizedDescription)"
+            }
+        }
         self.importJobs = persistence?.loadSnapshot().importJobs ?? []
         self.storageStats = persistence?.stats() ?? .empty
         self.needsDeferredVaultBootstrap = deferVaultBootstrap
@@ -694,6 +707,8 @@ final class LibraryStore {
                 !item.isTrashed
             case .inbox:
                 item.isInbox && !item.isTrashed
+            case .research:
+                false
             case .xBookmarks:
                 item.isXBookmark && !item.isTrashed
             case .files:
@@ -766,6 +781,8 @@ final class LibraryStore {
             result = items.filter { !$0.isTrashed }.count
         case .inbox:
             result = items.filter { $0.isInbox && !$0.isTrashed }.count
+        case .research:
+            result = researchWorkspaces.count
         case .xBookmarks:
             result = items.filter { $0.isXBookmark && !$0.isTrashed }.count
         case .files:
@@ -791,6 +808,255 @@ final class LibraryStore {
         }
         cachedCounts[filter] = result
         return result
+    }
+
+    func createResearchWorkspace(
+        name: String,
+        kind: ResearchWorkspaceKind = .research,
+        template: CreativeBoardTemplate? = nil
+    ) {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, let persistence else {
+            researchStorageError = "Enter a workspace name and make sure the local library database is available."
+            return
+        }
+        let now = Date()
+        let workspace = ResearchWorkspace(
+            id: UUID(),
+            name: trimmedName,
+            kind: kind,
+            template: template,
+            createdAt: now,
+            updatedAt: now
+        )
+        do {
+            try persistence.saveResearchWorkspace(workspace)
+            researchStorageError = nil
+            researchWorkspaces.append(workspace)
+            researchWorkspaces.sort { $0.updatedAt > $1.updatedAt }
+            selectResearchWorkspace(workspace.id)
+        } catch {
+            researchStorageError = "Could not create workspace: \(error.localizedDescription)"
+        }
+    }
+
+    func selectResearchWorkspace(_ id: UUID?) {
+        selectedResearchWorkspaceID = id
+        guard let id, let persistence else {
+            researchSnapshot = nil
+            return
+        }
+        do {
+            researchSnapshot = try persistence.loadResearchWorkspaceSnapshot(id: id)
+            if researchSnapshot == nil {
+                researchStorageError = "The selected workspace no longer exists."
+            } else {
+                researchStorageError = nil
+            }
+        } catch {
+            researchStorageError = "Could not load workspace: \(error.localizedDescription)"
+        }
+    }
+
+    func refreshResearchWorkspace() {
+        guard let selectedResearchWorkspaceID else { return }
+        selectResearchWorkspace(selectedResearchWorkspaceID)
+    }
+
+    func addResearchClaim(content: String, category: ResearchClaimCategory) {
+        guard let snapshot = researchSnapshot, let persistence else { return }
+        let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedContent.isEmpty else { return }
+        let now = Date()
+        let claim = ResearchClaim(
+            id: UUID(),
+            workspaceID: snapshot.workspace.id,
+            category: category,
+            content: trimmedContent,
+            reviewStatus: .accepted,
+            isAIGenerated: false,
+            analysisID: nil,
+            boardPosition: CGPoint(x: 680, y: 100 + CGFloat(snapshot.claims.count) * 190),
+            createdAt: now,
+            updatedAt: now
+        )
+        saveResearchChange { try persistence.saveResearchClaim(claim) }
+    }
+
+    func updateResearchClaim(_ claim: ResearchClaim, content: String, category: ResearchClaimCategory) {
+        guard let persistence else { return }
+        let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedContent.isEmpty else { return }
+        var updatedClaim = claim
+        updatedClaim.content = trimmedContent
+        updatedClaim.category = category
+        updatedClaim.updatedAt = Date()
+        saveResearchChange { try persistence.saveResearchClaim(updatedClaim) }
+    }
+
+    func moveResearchClaim(_ claim: ResearchClaim, to position: CGPoint) {
+        guard let persistence else { return }
+        var movedClaim = claim
+        movedClaim.boardPosition = position
+        movedClaim.updatedAt = Date()
+        saveResearchChange { try persistence.saveResearchClaim(movedClaim) }
+    }
+
+    func addResearchSource(
+        title: String,
+        sourceURI: String,
+        excerpt: String = "",
+        referenceID: UUID? = nil
+    ) {
+        guard let snapshot = researchSnapshot, let persistence else { return }
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedURI = sourceURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty, !trimmedURI.isEmpty else { return }
+        let source = ResearchSource(
+            id: UUID(),
+            workspaceID: snapshot.workspace.id,
+            title: trimmedTitle,
+            sourceURI: trimmedURI,
+            excerpt: excerpt.trimmingCharacters(in: .whitespacesAndNewlines),
+            referenceID: referenceID,
+            boardPosition: CGPoint(x: 220, y: 100 + CGFloat(snapshot.sources.count) * 180),
+            createdAt: Date()
+        )
+        saveResearchChange { try persistence.saveResearchSource(source) }
+    }
+
+    func addResearchSource(from reference: ReferenceItem, excerpt: String = "") {
+        guard let persistence,
+              let uri = Self.researchSourceURI(
+                  for: reference,
+                  originalsURL: persistence.originalsURL,
+                  vaultRootURL: persistence.rootURL
+              ) else {
+            researchStorageError = "Could not add source: no existing URL or stored source file was found for this reference."
+            return
+        }
+        addResearchSource(
+            title: reference.title,
+            sourceURI: uri,
+            excerpt: excerpt,
+            referenceID: reference.id
+        )
+    }
+
+    static func researchSourceURI(
+        for reference: ReferenceItem,
+        originalsURL: URL,
+        vaultRootURL: URL
+    ) -> String? {
+        if let websiteURL = reference.websiteURL {
+            return websiteURL.absoluteString
+        }
+
+        let fileManager = FileManager.default
+        let originalURL = originalsURL.appendingPathComponent(reference.fileName)
+        if fileManager.fileExists(atPath: originalURL.path) {
+            return originalURL.path
+        }
+
+        let packageURL = vaultRootURL
+            .appendingPathComponent("raw/\(MarkdownVault.slug(for: reference))", isDirectory: true)
+        let originalPathURL = packageURL.appendingPathComponent("original-path.txt")
+        if let originalPath = try? String(contentsOf: originalPathURL, encoding: .utf8) {
+            let path = originalPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !path.isEmpty, fileManager.fileExists(atPath: path) {
+                return path
+            }
+        }
+
+        for fileName in ["extracted.txt", "source.md"] {
+            let sourceURL = packageURL.appendingPathComponent(fileName)
+            if fileManager.fileExists(atPath: sourceURL.path) {
+                return sourceURL.path
+            }
+        }
+        return nil
+    }
+
+    func moveResearchSource(_ source: ResearchSource, to position: CGPoint) {
+        guard let persistence else { return }
+        var movedSource = source
+        movedSource.boardPosition = position
+        saveResearchChange { try persistence.saveResearchSource(movedSource) }
+    }
+
+    func linkResearchClaim(_ claim: ResearchClaim, to source: ResearchSource, relation: ClaimSourceRelation) {
+        guard let persistence else { return }
+        let link = ResearchClaimSourceLink(
+            claimID: claim.id,
+            sourceID: source.id,
+            relation: relation,
+            note: ""
+        )
+        saveResearchChange { try persistence.saveResearchClaimSourceLink(link) }
+    }
+
+    func addInvestigationEvent(
+        title: String,
+        detail: String,
+        occurredAt: Date,
+        sourceID: UUID?
+    ) {
+        guard let snapshot = researchSnapshot, let persistence else { return }
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else { return }
+        let event = InvestigationEvent(
+            id: UUID(),
+            workspaceID: snapshot.workspace.id,
+            occurredAt: occurredAt,
+            title: trimmedTitle,
+            detail: detail.trimmingCharacters(in: .whitespacesAndNewlines),
+            sourceID: sourceID,
+            createdAt: Date()
+        )
+        saveResearchChange { try persistence.saveInvestigationEvent(event) }
+    }
+
+    func addResearchAnalysis(_ analysis: ResearchAnalysis) {
+        guard let persistence else { return }
+        saveResearchChange { try persistence.saveResearchAnalysis(analysis) }
+    }
+
+    func acceptResearchAnalysis(_ analysis: ResearchAnalysis) {
+        guard let snapshot = researchSnapshot, let persistence,
+              analysis.status == .proposed else { return }
+        let now = Date()
+        let claim = ResearchClaim(
+            id: UUID(),
+            workspaceID: snapshot.workspace.id,
+            category: .interpretation,
+            content: analysis.content,
+            reviewStatus: .accepted,
+            isAIGenerated: true,
+            analysisID: analysis.id,
+            boardPosition: CGPoint(x: 680, y: 100 + CGFloat(snapshot.claims.count) * 190),
+            createdAt: now,
+            updatedAt: now
+        )
+        saveResearchChange {
+            try persistence.acceptResearchAnalysis(id: analysis.id, claim: claim)
+        }
+    }
+
+    func rejectResearchAnalysis(_ analysis: ResearchAnalysis) {
+        guard let snapshot = researchSnapshot, let persistence else { return }
+        saveResearchChange {
+            try persistence.rejectResearchAnalysis(id: analysis.id, workspaceID: snapshot.workspace.id)
+        }
+    }
+
+    private func saveResearchChange(_ write: () throws -> Void) {
+        do {
+            try write()
+            researchStorageError = nil
+            refreshResearchWorkspace()
+        } catch {
+            researchStorageError = "Could not save research workspace changes: \(error.localizedDescription)"
+        }
     }
 
     func select(_ item: ReferenceItem, additive: Bool = false) {

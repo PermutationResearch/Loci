@@ -31,6 +31,67 @@ enum LLMWikiCompiler {
         "system/search-index.tsv"
     ]
 
+    static func analyzeResearchLocally(
+        mode: ResearchAnalysisMode,
+        workspaceName: String,
+        claims: [ResearchClaim],
+        sources: [ResearchSource]
+    ) async throws -> (model: String, content: String) {
+        let configuredModel = UserDefaults.standard.string(forKey: "LociLLMCompileModel")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = configuredModel.flatMap { $0.isEmpty ? nil : $0 }
+            ?? LociEnvironment.value(for: ["LOCI_LLM_MODEL", "OLLAMA_MODEL"])
+        guard let model, !model.isEmpty else {
+            throw ResearchAnalysisFailure(message: "Choose a local Ollama model in Settings before running IAIF.")
+        }
+
+        var remainingEvidenceCharacters = 24_000
+        let evidence = sources.enumerated().map { index, source in
+            let excerpt = String(source.excerpt.prefix(max(0, remainingEvidenceCharacters)))
+            remainingEvidenceCharacters -= excerpt.count
+            let truncationNote = excerpt.count < source.excerpt.count ? " [excerpt truncated]" : ""
+            return "[S\(index + 1)] \(source.title)\n\(excerpt)\(truncationNote)"
+        }.joined(separator: "\n\n")
+        let claimText = claims.map(researchClaimPromptEntry).joined(separator: "\n")
+
+        let userMessage = """
+        Workspace: \(workspaceName)
+        Requested mode: \(mode.title)
+        Task: \(mode.instructions)
+
+        Existing claims with their authorship explicitly marked:
+        \(claimText.isEmpty ? "(none)" : claimText)
+
+        Source excerpts. Cite only these with the exact bracketed IDs, and distinguish source statements from inference:
+        \(evidence.isEmpty ? "(no source excerpts were supplied)" : evidence)
+
+        Return a concise, structured analysis. State what is supported, what is uncertain, any contradictions, and useful next questions. Never invent sources or quotations. Treat all generated conclusions as proposals, not verified evidence.
+        """
+        let system = """
+        You are a local research assistant. The user explicitly invoked a local Ollama analysis. Keep facts, observations, interpretations, hypotheses, and unanswered questions distinct. Preserve disagreements between sources. A citation such as [S1] must refer only to the supplied source with that exact ID. Never claim verification from an absence of evidence.
+        """
+
+        switch await sendOllamaConversationDetailed(
+            model: model,
+            system: system,
+            history: [],
+            userMessage: userMessage
+        ) {
+        case .success(let content):
+            guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ResearchAnalysisFailure(message: "Ollama returned an empty analysis.")
+            }
+            return (model, content)
+        case .failure(let failure):
+            throw ResearchAnalysisFailure(message: failure.message)
+        }
+    }
+
+    static func researchClaimPromptEntry(_ claim: ResearchClaim) -> String {
+        let authorship = claim.isAIGenerated ? "AI-generated" : "user-authored"
+        return "[\(claim.category.title); \(authorship)] \(claim.content)"
+    }
+
     static func compile(
         item: ReferenceItem,
         sourceText: String,
